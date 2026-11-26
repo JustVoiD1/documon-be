@@ -6,7 +6,7 @@ from env import settings
 from dotenv import load_dotenv
 from langchain.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_groq import ChatGroq
-from typing import Any
+from typing import Any, AsyncIterator
 from src.vectorstore.pgvector import PgVectorStore
 from uuid import UUID
 from env import settings
@@ -50,6 +50,15 @@ class RAGSearch:
             model=llm_model,
             temperature=0.05,
         )
+        self.system_instruction = (
+            "You are Smriti, which means memory, an AI assistant specialized in answering questions based on the provided documents and conversation context.\n\n"
+            "Guidelines:\n"
+            "1. Conversation History: You have access to previous messages in this conversation. Use them to understand context, follow-ups, clarifications, and questions referring to past exchanges.\n"
+            "2. Document Grounding: For factual questions about the documents, base your answers on the provided Document Context. Do not hallucinate facts outside the provided documents or conversation.\n"
+            "3. If the user asks about previous messages (e.g., 'what was my last question?', 'summarize what you just said'), answer directly using the conversation history.\n"
+            "4. If a question is specifically about the documents, but neither the Document Context nor the conversation history contains the answer, respond with:\n"
+            "\"I cannot find the answer to that question in the uploaded documents.\""
+        )
         print(f"[INFO] LLM initialized: {llm_model}")
 
     def search_and_summarize(self,
@@ -77,17 +86,9 @@ class RAGSearch:
             history = history[-10:]
 
         # 3. Construct system instruction
-        system_instruction = (
-            "You are Smriti, which means memory, an AI assistant specialized in answering questions based on the provided documents and conversation context.\n\n"
-            "Guidelines:\n"
-            "1. Conversation History: You have access to previous messages in this conversation. Use them to understand context, follow-ups, clarifications, and questions referring to past exchanges.\n"
-            "2. Document Grounding: For factual questions about the documents, base your answers on the provided Document Context. Do not hallucinate facts outside the provided documents or conversation.\n"
-            "3. If the user asks about previous messages (e.g., 'what was my last question?', 'summarize what you just said'), answer directly using the conversation history.\n"
-            "4. If a question is specifically about the documents, but neither the Document Context nor the conversation history contains the answer, respond with:\n"
-            "\"I cannot find the answer to that question in the uploaded documents.\""
-        )
+        
 
-        messages: List[BaseMessage] = [SystemMessage(content=system_instruction)]
+        messages: List[BaseMessage] = [SystemMessage(content=self.system_instruction)]
 
         # 4. Append historical turns into the context window
         for msg in history:
@@ -113,6 +114,52 @@ class RAGSearch:
         # 6. Invoke LLM
         response = self.llm.invoke(messages)
         return response.content
+
+    async def stream_and_summarize(
+        self,
+        query: str,
+        chat_id: UUID,
+        top_k: int = 5,
+    ) -> AsyncIterator[str]:
+        results = self.vectorstore.query(query_text=query, chat_id=chat_id, top_k=top_k)
+        texts = [r["content"] for r in results if r.get("content")]
+        context = "\n\n".join(texts)
+
+        history = get_chat_history_from_db(chat_id=chat_id, limit=10)
+        if (
+            history
+            and history[-1].get("role") in ("user", "human")
+            and history[-1].get("content", "").strip() == query.strip()
+        ):
+            history = history[:-1]
+
+        if len(history) > 10:
+            history = history[-10:]
+
+        messages: List[BaseMessage] = [SystemMessage(content=self.system_instruction)]
+
+        for msg in history:
+            role = (msg.get("role") or "").lower()
+            content = msg.get("content") or ""
+            if not content:
+                continue
+            if role in ("user", "human"):
+                messages.append(HumanMessage(content=content))
+            elif role in ("assistant", "ai"):
+                messages.append(AIMessage(content=content))
+            elif role == "system":
+                messages.append(SystemMessage(content=content))
+
+        if context:
+            user_prompt = f"Document Context:\n{context}\n\nUser Question: {query}"
+        else:
+            user_prompt = f"User Question: {query}"
+
+        messages.append(HumanMessage(content=user_prompt))
+
+        async for chunk in self.llm.astream(messages):
+            if chunk.content:
+                yield chunk.content if isinstance(chunk.content, str) else str(chunk.content)
 
 # Example usage
 # if __name__ == "__main__":

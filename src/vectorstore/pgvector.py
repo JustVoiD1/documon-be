@@ -22,16 +22,12 @@ class SearchResultItem(TypedDict):
 class PgVectorStore:
     def __init__(self, model_name: str = 'GPTCache/paraphrase-albert-onnx', chunk_size: int = 1000, chunk_overlap: int = 200):
         self.model_name = model_name
-        self._model = None
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
-    @property
-    def model(self):
-        if self._model is None:
-            print(f"[INFO] Lazily loading embedding model: {self.model_name}")
-            self._model = embedding_model.DefaultEmbeddingFunction(self.model_name)
-        return self._model
+        print(f"[INFO]  loading embedding model: {self.model_name}")
+        self.model = embedding_model.DefaultEmbeddingFunction(self.model_name)
+        print(f"[INFO]  Loaded: {self.model_name}")
 
 
     def init_tables(self):

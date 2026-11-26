@@ -1,15 +1,14 @@
-from datetime import datetime
 import math
-import uvicorn
 
-from fastapi import Header
 import io
+import asyncio
+import json
 from pathlib import Path
 from uuid import UUID, uuid4
 from typing import Dict, List, Any, Optional
 from env import settings
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Query, UploadFile, File, Form, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -130,8 +129,73 @@ def health_check():
         status="healthy",
         engine="active"
     )
+@app.post("/api/query")
+async def query_endpoint(req: QueryRequest):
+    """
+    **RAG Query Endpoint (Streaming):** Searches your documents and streams the LLM
+    answer as a Vercel AI SDK UI Message stream over HTTP (SSE).
+    """
+    if not rag_coordinator:
+        print("[ERROR] Search engine database is unavailable.")
+        raise HTTPException(status_code=500, detail="Search engine database is unavailable.")
 
-@app.post("/api/query", response_model=QueryResponse)
+    try:
+        parsed_chat_id = UUID(req.chat_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid chat_id format.") from exc
+
+    # Verify streaming method exists on coordinator/searcher; fall back if needed
+    stream_fn = getattr(rag_coordinator, "stream_and_summarize", None)
+    if stream_fn is None and hasattr(rag_coordinator, "rag_search"):
+        stream_fn = getattr(rag_coordinator.rag_search, "stream_and_summarize", None)
+
+    if stream_fn is None:
+        raise HTTPException(
+            status_code=500,
+            detail="stream_and_summarize is not implemented on rag_coordinator.",
+        )
+
+    message_id = f"msg_{uuid4().hex}"
+    text_part_id = f"txt_{uuid4().hex}"
+
+    async def event_stream():
+        try:
+            yield f"data: {json.dumps({'type': 'start', 'messageId': message_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'text-start', 'id': text_part_id})}\n\n"
+
+            async for chunk in stream_fn(
+                query=req.query,
+                chat_id=parsed_chat_id,
+                top_k=req.top_k,
+            ):
+                delta = chunk if isinstance(chunk, str) else str(chunk)
+                if delta:
+                    yield f"data: {json.dumps({'type': 'text-delta', 'id': text_part_id, 'delta': delta})}\n\n"
+
+            yield f"data: {json.dumps({'type': 'text-end', 'id': text_part_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'finish'})}\n\n"
+            yield "data: [DONE]\n\n"
+        except asyncio.CancelledError:
+            # Client disconnected or aborted stream
+            return
+        except Exception as exc:
+            print(f"[ERROR] Streaming LLM compilation generation failed: {exc}")
+            error_event = {"type": "error", "errorText": f"LLM compilation generation failed: {exc}"}
+            yield f"data: {json.dumps(error_event)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "x-vercel-ai-ui-message-stream": "v1",
+        },
+    )
+
+@app.post("/api/query1", response_model=QueryResponse)
 async def query_endpoint(req: QueryRequest):
     """
     **RAG Query Endpoint:** Searches your documents and utilizes the Gemini LLM
